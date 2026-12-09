@@ -1,36 +1,43 @@
-"""Read-through store for index counters.
+"""Read-through staging store for index counters.
 
 Contract
 --------
 ``Cache(index, capacity=64)``
-    Store in front of the index it is bound to, keyed by the value the caller
-    looked up.
+    Bounded least-recently-used store bound to one :class:`~honeypipe.index.Index`.
+    Entries are keyed by ``(family, value)`` so equal values in different
+    families never alias.  The effective capacity is at least one: a requested
+    ``0`` or ``1`` keeps exactly one resident, and storing beyond the capacity
+    evicts the least recently used key.
 
 ``lookup(family, value, meter=None) -> {"n": int, "f": int} | None``
-    Cached counters, or ``None`` when the value is absent.  One ``query_ops``
-    unit per call plus ``cache_hits`` / ``cache_misses``.
+    Returns a private copy of the cached counters, or ``None`` when the key is
+    absent or its slot was filled from an older index generation.  One
+    ``query_ops`` unit is charged per call plus ``cache_hits`` /
+    ``cache_misses``; a hit refreshes LRU recency.
 
 ``store(family, value, stat, meter=None) -> None``
-    Keeps the counters handed in for later reads.
+    Stores private copies of the counters stamped with the current index
+    generation and evicts LRU residents past capacity.
 
 ``peek(family, value) -> dict | None``
-    Reads without touching counters or metrics.
+    Reads without touching counters or recency; stale generations read as
+    absent so an old count can never be handed out after the table moved.
+
+``clear() -> None``
 
 ``entries() -> [(family, value, n, f), ...]``
-    Current residents in the order they were stored.
+    Live residents in sorted ``(family, value)`` order (the listing order is
+    therefore independent of access history).  A stale slot is transparently
+    refreshed from the bound index without charging the query meter.
 
 ``dump() -> bytes``
-    Encoding of the residents in that same order.
-
-The store is keyed by the looked-up value because a value is what a caller
-reaches for; the family travels along inside the entry so the listing can still
-name it.  Entries are handed out exactly as they were stored, which keeps a
-repeat read free of copies.
+    Deterministic JSON encoding of the sorted residents.
 """
 
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 
 from .ingest import bump
 
@@ -43,31 +50,69 @@ class Cache:
 
     def __init__(self, index, capacity=DEFAULT_CAPACITY):
         self._index = index
+        # The contract treats 0 as the smallest live footprint: capacity 0
+        # and capacity 1 both retain a single cell.
         self._capacity = max(1, int(capacity))
-        self._items = {}
+        self._items = OrderedDict()
+
+    @property
+    def capacity(self):
+        return self._capacity
+
+    def _generation(self):
+        return getattr(self._index, "version", 0)
+
+    def _is_current(self, slot):
+        return slot is not None and slot.get("version") == self._generation()
 
     def lookup(self, family, value, meter=None):
         bump(meter, "query_ops")
-        slot = self._items.get(value)
-        if slot is None:
+        key = (family, value)
+        slot = self._items.get(key)
+        if not self._is_current(slot):
+            if slot is not None:
+                del self._items[key]
             bump(meter, "cache_misses")
             return None
+        self._items.move_to_end(key)
         bump(meter, "cache_hits")
-        return slot["stat"]
+        stat = slot["stat"]
+        return {"n": int(stat["n"]), "f": int(stat["f"])}
 
     def store(self, family, value, stat, meter=None):
-        self._items[value] = {"family": family, "stat": stat}
+        key = (family, value)
+        self._items[key] = {
+            "family": family,
+            "stat": {"n": int(stat["n"]), "f": int(stat["f"])},
+            "version": self._generation(),
+        }
+        self._items.move_to_end(key)
+        while len(self._items) > self._capacity:
+            self._items.popitem(last=False)
 
     def peek(self, family, value):
-        slot = self._items.get(value)
-        return None if slot is None else slot["stat"]
+        slot = self._items.get((family, value))
+        if not self._is_current(slot):
+            return None
+        stat = slot["stat"]
+        return {"n": int(stat["n"]), "f": int(stat["f"])}
 
     def clear(self):
         self._items.clear()
 
     def entries(self):
-        return [(slot["family"], value, slot["stat"]["n"], slot["stat"]["f"])
-                for value, slot in self._items.items()]
+        """Return ``(family, value, n, f)`` rows in sorted key order."""
+        rows = []
+        for key, slot in sorted(self._items.items()):
+            family, value = key
+            n, f = int(slot["stat"]["n"]), int(slot["stat"]["f"])
+            if not self._is_current(slot) and hasattr(self._index, "examine"):
+                live = self._index.examine(family, value)
+                n, f = int(live["n"]), int(live["f"])
+                slot["stat"] = {"n": n, "f": f}
+                slot["version"] = self._generation()
+            rows.append((family, value, n, f))
+        return rows
 
     def dump(self, meter=None):
         payload = [list(row) for row in self.entries()]
